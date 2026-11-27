@@ -160,6 +160,6 @@ Then run `/brigadier setup` in a wmux tab. It finds `jq` and the other tools win
 
 ---
 
-Brigadier has a big sibling: the [Brigadier app](https://github.com/syncra-studio/brigadier-ai).
+Brigadier has a big sibling: the [Brigadier app](https://github.com/syncra-studio/brigadier).
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
