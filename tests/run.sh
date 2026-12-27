@@ -28,6 +28,8 @@ fi
 
 step "unit (policy, config, runs, rebirth, reviews, codex, doctor, install copy)"
 bash tests/test_unit.sh || status=1
+step "run records, ownership, worker settings and streams"
+bash tests/test_runs.sh || status=1
 step "setup on macOS, Linux and Windows (fake package managers)"
 bash tests/test_setup.sh || status=1
 step "worker lifecycle on every backend (fake cmux, fake wmux, fake openwong2kim wmux, fake tmux background, fake tmux attached)"

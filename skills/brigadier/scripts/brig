@@ -617,12 +617,89 @@ cmd_init() {
   printf '%s\n' "$extra" >>"$RUN/run.env"
   # shellcheck disable=SC1091
   source "$RUN/run.env"
+  write_run_files "$slug"
   bind_identity "$RUN"
   log_event "init $id backend=$b mode=${MODE:-?}"
   echo "$RUN"
   echo "BRIG_RUN=$id"
   echo "backend: $b ($MODE)"
   be_watch_hint
+}
+
+# Decisions and open items have their own files, so they survive a long ledger and a rebirth whole.
+write_run_files() {
+  cat >"$RUN/decisions.md" <<EOF
+# Decisions · $1
+
+Append-only: nothing is deleted or reworded. The one edit allowed is \`not yet shown\` → \`shown <time>\`.
+Times come from \`date '+%m-%d %H:%M'\`, never typed. A later entry replaces an earlier one by saying \`supersedes D<n>\`.
+
+- The user's: \`D<n> · <MM-DD HH:MM> · user · "<their words>" · answers: "<the option text, verbatim>" · <scope>\`
+- Yours: \`D<n> · <MM-DD HH:MM> · by brigadier · not yet shown · <what you decided> · why: <reason> · <scope>\`
+
+EOF
+  cat >"$RUN/open.md" <<EOF
+# Open · $1
+
+Questions to the user, "waiting on you" items (things only the user can do) and promises. Nothing is deleted.
+Times come from \`date '+%m-%d %H:%M'\`, never typed.
+
+- Entry: \`O<n> · asked <MM-DD HH:MM> · question | waiting | promise · <the exact ask>\`
+- Raised with the user: add \`· shown <time>\` to the entry.
+- Closed: add an indented line under it, \`closed <time> · <how>\`.
+
+EOF
+}
+
+# brig log <text...> | brig log -: one Timeline line in the ledger, stamped with the real local time.
+cmd_log() {
+  local msg line l
+  RUN="$(run_dir)"; l="$RUN/ledger.md"
+  if [[ "$*" == - ]]; then msg="$(cat)"; else msg="$*"; fi
+  msg="${msg//$'\r'/}"; msg="${msg//$'\n'/ }"
+  [[ -n "${msg//[[:space:]]/}" ]] || die "log: empty text"
+  # Never glue onto an unfinished last line.
+  if [[ -s "$l" && -n "$(tail -c1 "$l")" ]]; then echo >>"$l"; fi
+  grep -q '^## Timeline' "$l" 2>/dev/null || printf '\n## Timeline\n' >>"$l"
+  line="- $(date '+%m-%d %H:%M') $msg"
+  printf '%s\n' "$line" >>"$l"
+  printf '%s\n' "$line"
+}
+
+# brig check-doc <file> [--decisions FILE]: which current decisions a plan or brief never cites.
+# An entry another one supersedes isn't current.
+cmd_check_doc() {
+  local doc="${1:?usage: brig check-doc <file> [--decisions FILE]}" dec=""; shift
+  while (( $# )); do
+    case "$1" in
+      --decisions) dec="${2:?--decisions needs a file}"; shift 2 ;;
+      *) die "check-doc: unknown flag $1" ;;
+    esac
+  done
+  doc="$(abspath "$doc")"
+  [[ -f "$doc" ]] || die "check-doc: no such file: $doc"
+  if [[ -n "$dec" ]]; then dec="$(abspath "$dec")"; else dec="$(run_dir)/decisions.md"; fi
+  [[ -f "$dec" ]] || die "check-doc: no decisions file $dec (pass --decisions FILE)"
+  local entry='^[[:space:]]*(- )?D[0-9]+ ·' ids sup cited id line bad="" n=0 miss=0
+  ids="$(grep -E "$entry" "$dec" | grep -oE 'D[0-9]+ ·' | cut -d' ' -f1 | awk '!seen[$0]++' || true)"
+  sup="$(grep -oiE 'supersedes:? +D[0-9]+(, *D[0-9]+)*' "$dec" | grep -oE 'D[0-9]+' || true)"
+  cited="$(LC_ALL=C tr -c 'A-Za-z0-9_' '\n' <"$doc" | grep -xE 'D[0-9]+' | sort -u || true)"
+  echo "decisions: $dec"
+  for id in $ids; do
+    if grep -qx "$id" <<<"$sup"; then continue; fi
+    n=$((n + 1))
+    if grep -qx "$id" <<<"$cited"; then continue; fi
+    if (( miss == 0 )); then echo "never cited in $doc (put each in a step's scope or done-when, mark it \"D<n>: no step needed\", or ask the user):"; fi
+    miss=$((miss + 1))
+    line="$(grep -m1 -E "^[[:space:]]*(- )?$id ·" "$dec" | tr -d '\r' | sed -E 's/^[[:space:]]*(- )?//')"
+    echo "  ${line:0:200}"
+  done
+  for id in $cited; do
+    if ! grep -qx "$id" <<<"$ids"; then bad+=" $id"
+    elif grep -qx "$id" <<<"$sup"; then bad+=" $id(superseded)"; fi
+  done
+  if [[ -n "$bad" ]]; then echo "cited but not a current decision:$bad"; fi
+  echo "$(( n - miss )) of $n current decisions cited"
 }
 
 # Bind this session to a run (resume, or a second tab).
@@ -1199,11 +1276,11 @@ cmd_finish() {
 }
 
 # brig review code (--base REF | --commit SHA | --uncommitted) [--repo DIR] [--out FILE] [--effort E] [--focus TEXT]
-# brig review plan <file> [--repo DIR] [--out FILE] [--effort E] [--focus TEXT]
+# brig review plan <file> [--decisions FILE] [--repo DIR] [--out FILE] [--effort E] [--focus TEXT]
 # Read-only review by Codex when available, else by a read-only Claude session. Prints and saves it.
 cmd_review() {
   local kind="${1:?usage: brig review code|plan ...}"; shift
-  local target=() plan="" out="" effort="" focus="" repo=""
+  local target=() plan="" out="" effort="" focus="" repo="" dec=""
   if [[ "$kind" == plan ]]; then plan="${1:?plan file}"; shift; [[ -f "$plan" ]] || die "no such file: $plan"; plan="$(abspath "$plan")"; fi
   while (( $# )); do
     case "$1" in
@@ -1213,6 +1290,8 @@ cmd_review() {
       --out) out="$(abspath "$2")"; shift 2 ;;
       --effort) effort="$2"; shift 2 ;;
       --focus) focus="$2"; shift 2 ;;
+      --decisions) [[ "$kind" == plan ]] || die "review: --decisions is for plan reviews"
+                   dec="$(abspath "$2")"; [[ -f "$dec" ]] || die "no such file: $2"; shift 2 ;;
       *) die "review: unknown flag $1" ;;
     esac
   done
@@ -1229,7 +1308,14 @@ cmd_review() {
     else die "review: not in a git checkout; pass --repo DIR"; fi
   fi
   [[ -d "$repo" ]] || die "review: no such repo $repo"
-  local scope="" prompt
+  local scope="" prompt ask=""
+  # A plan review checks the plan against the run's decisions, once there are any.
+  if [[ "$kind" == plan ]]; then
+    if [[ -z "$dec" && -n "${RUN:-}" ]] && grep -qE '^[[:space:]]*(- )?D[0-9]+ ·' "$RUN/decisions.md" 2>/dev/null; then dec="$RUN/decisions.md"; fi
+    if [[ -n "$dec" ]]; then
+      ask=" The decisions this plan must carry out are in $(native_path "$dec"), one per id (D1, D2, …); an entry that says it supersedes an earlier id replaces it. Before the verdict, answer three questions against it, citing ids and plan lines: 1. Missing: which decisions does the plan not carry out, or carry out without citing the id? 2. Changed: which plan lines contradict or alter a decision? 3. Added: which plan lines does no decision cover, and are not marked \"proposed\"?"
+    fi
+  fi
   case "$kind" in
     code)
       (( ${#target[@]} )) || die "review code needs --base REF, --commit SHA or --uncommitted"
@@ -1246,7 +1332,7 @@ cmd_review() {
       prompt="Review $scope in this repository. Report concrete bugs and risks with file:line, severity (high/medium/low) and the fix you recommend. Do not modify any files.${focus:+ Focus only on: $focus.}"
       ;;
     plan)
-      prompt="Review the implementation plan in $(native_path "$plan") for the project in this repository. Read it, and the project's own plan and decision documents it relies on (e.g. docs/, AGENTS.md, CLAUDE.md, README). Report only concrete problems: contradictions with the project's documented plan or settled decisions, missing or out-of-scope work, wrong or outdated libraries, versions or APIs, risky ordering, needless complexity. For each problem give severity (high/medium/low), the issue, and the fix you recommend. End with one verdict line: APPROVE, APPROVE WITH CHANGES, or REVISE. Do not modify any files.${focus:+ Focus: $focus}"
+      prompt="Review the implementation plan in $(native_path "$plan") for the project in this repository. Read it, and the project's own plan and decision documents it relies on (e.g. docs/, AGENTS.md, CLAUDE.md, README). Report only concrete problems: contradictions with the project's documented plan or settled decisions, missing or out-of-scope work, wrong or outdated libraries, versions or APIs, risky ordering, needless complexity. For each problem give severity (high/medium/low), the issue, and the fix you recommend.$ask End with one verdict line: APPROVE, APPROVE WITH CHANGES, or REVISE. Do not modify any files.${focus:+ Focus: $focus}"
       ;;
     *) die "review kind must be code or plan" ;;
   esac
@@ -1543,8 +1629,11 @@ brig $BRIG_VERSION: Brigadier worker control (runs live in $BRIG_HOME/runs)
   ack                             a reborn brigadier confirms it has recovered
   finish "<outcome>"              mark the run finished, notify, clean up the background tmux session
   review code (--base REF|--commit SHA|--uncommitted) [--repo DIR] [--out F] [--effort E] [--focus T]
-  review plan <file> [--repo DIR] [--out F] [--effort E] [--focus T]
-                                  read-only review: Codex if available, else Claude (BRIG_REVIEWER)
+  review plan <file> [--decisions F] [--repo DIR] [--out F] [--effort E] [--focus T]
+                                  read-only review: Codex if available, else Claude (BRIG_REVIEWER). A plan is also
+                                  checked against the run's decisions.md: what it misses, changes or adds
+  check-doc <file> [--decisions F]  current decisions the document never cites, and cited ids that aren't current
+  log <text> | log -              add a line to the ledger's Timeline, stamped with the real local time
   version | help
 Settings: $USER_CONFIG, per run <run>/config.env, or BRIG_* environment variables (see config.example.env).
 EOF
@@ -1555,6 +1644,7 @@ case "$sub" in
   _hook) cmd__hook "$@" ;;
   -h|--help) cmd_help ;;
   --version) cmd_version ;;
-  init|use|run|runs|spawn|send|key|trust|handoff|kill|rebirth|ack|last|screen|status|watch|check|wait|finish|review|config|doctor|setup|version|help) "cmd_$sub" "$@" ;;
+  init|use|run|runs|spawn|send|key|trust|handoff|kill|rebirth|ack|last|screen|status|watch|check|wait|finish|log|review|config|doctor|setup|version|help) "cmd_$sub" "$@" ;;
+  check-doc) cmd_check_doc "$@" ;;
   *) die "unknown command '$sub' (see 'brig help')" ;;
 esac
