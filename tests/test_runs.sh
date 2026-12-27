@@ -77,4 +77,47 @@ check "the next one gets its own file" test "$(cat "$R/msgs/w01-msg-2.md")" == a
 expect_has "empty stdin is refused" "$(printf '' | brig send w01 - 2>&1)" "empty message"
 brig kill w01 >/dev/null; unset BRIG_RUN
 
+echo "== one leader per run"
+new_env cmux
+RID="$(run_id_of "$(brig init owner)")"; export BRIG_RUN="$RID"; R="$BRIG_HOME/runs/$RID"
+fake_mode w01 ask; brig spawn w01 "$E_DIR/task.md" >/dev/null 2>&1
+check "a new run has no owner: any session may act" test ! -e "$R/owner"
+old() { CLAUDE_CODE_SESSION_ID=old-session brig "$@"; }
+new() { env -u CMUX_SURFACE_ID CLAUDE_CODE_SESSION_ID=new-session bash "$SKILL/scripts/brig" "$@"; }
+old wait 5 >/dev/null 2>&1
+(old wait 60 >"$E_DIR/old-wait" 2>&1) & wp=$!
+export FAKE_SUCCESSOR_ID=new-session; fake_mode successor ack
+out="$(CMUX_SURFACE_ID="" BRIG_REBIRTH_TIMEOUT=20 old rebirth 2>&1)"
+expect_has "a rebirth hands the run over" "$out" "REBIRTH_OK"
+expect_has "to the session that acked" "$(cat "$R/owner")" "session=new-session"
+expect_has "and names its terminal" "$(cat "$R/owner")" "surface=$(cat "$R/rebirth.surface")"
+wait "$wp"
+expect_has "the old session's wait ends" "$(cat "$E_DIR/old-wait")" "so this one must stop"
+for c in "send w01 hi" "spawn w09 $E_DIR/task.md" "kill w01" "log x" "finish x" "wait 1" "rebirth" "handoff w01"; do
+  # shellcheck disable=SC2086 # words
+  expect_has "the old session can't ${c%% *}" "$(old $c 2>&1)" "another session has led this run"
+done
+expect_has "but can still look" "$(old status 2>&1)" "w01"
+expect_has "the new session acts" "$(new send w01 hi 2>&1)" "sent to w01"
+expect_has "so does a shell outside Claude Code" "$(brig send w01 hi 2>&1)" "sent to w01"
+expect_has "and a worker is never refused" "$(BRIG_WORKER=w01 old log from-worker 2>&1)" "from-worker"
+expect_has "the leader's tab keeps the run after /clear" "$(CMUX_SURFACE_ID="$(cat "$R/rebirth.surface")" CLAUDE_CODE_SESSION_ID=cleared brig log cleared 2>&1)" "cleared"
+
+echo "== the next rebirth, and taking a run over"
+token="$(sed -n 's/.*BRIG_SUCCESSOR=//p' "$R/rebirth.sh" | tail -1)"
+check "the successor's pass is spent once it acked" test ! -e "$R/rebirth.next"
+echo "$token" >"$R/rebirth.next"
+expect_has "a successor may act before its ack" "$(BRIG_SUCCESSOR="$token" CLAUDE_CODE_SESSION_ID=third brig log third 2>&1)" "third"
+expect_has "with the current pass only" "$(BRIG_SUCCESSOR=stale CLAUDE_CODE_SESSION_ID=third brig log third 2>&1)" "another session"
+expect_has "use is refused while the leader's terminal is open" "$(old use "$RID" 2>&1)" "brig use $RID --take"
+expect_has "still led by the new session" "$(cat "$R/owner")" "session=new-session"
+old use "$RID" --take >/dev/null 2>&1
+expect_has "--take moves the run" "$(cat "$R/owner")" "session=old-session"
+expect_has "and the other session is out" "$(new send w01 hi 2>&1)" "another session"
+printf 'session=dead\nat=01-01 00:00\nsurface=gone-tab\n' >"$R/owner"
+expect_has "a run whose leader's terminal is gone is taken over by use" "$(old use "$RID" 2>&1)" "$R"
+expect_has "and gets the new owner" "$(cat "$R/owner")" "session=old-session"
+brig kill successor >/dev/null; brig kill w01 >/dev/null
+unset BRIG_RUN FAKE_SUCCESSOR_ID
+
 summary

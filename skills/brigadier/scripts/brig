@@ -423,6 +423,33 @@ open_run() {
   load_backend "$BACKEND"
 }
 
+# One leader per run. When a session takes a run over (`brig ack`, or `brig use` on a run whose leader
+# is gone), <run>/owner names it, and from then on brig refuses to act for any other Claude session, so
+# the brigadier that handed over can't keep going. No owner file: any session may act. Workers and
+# shells outside Claude Code are never refused. Needs open_run.
+owner_field() { sed -n "s/^$1=//p" "$RUN/owner" 2>/dev/null | head -1; }
+not_owner() {
+  [[ -f "$RUN/owner" && -z "${BRIG_WORKER:-}" && -n "${CLAUDE_CODE_SESSION_ID:-}" ]] || return 1
+  local s; s="$(owner_field session)"
+  [[ -n "$s" && "$s" != "$CLAUDE_CODE_SESSION_ID" ]] || return 1
+  # The successor of a rebirth in progress reads and waits before its ack.
+  [[ -n "${BRIG_SUCCESSOR:-}" && "$BRIG_SUCCESSOR" == "$(readf "$RUN/rebirth.next")" ]] && return 1
+  # The leader's own tab after a /clear: a new session id, the same terminal.
+  s="$(owner_field surface)"
+  [[ -z "$s" || "$s" != "$(be_self_id)" ]]
+}
+check_owner() {
+  if not_owner; then
+    die "another session has led this run since $(owner_field at) ($(owner_field session)), so this one must stop. Only if the user says that session is gone or should give the run up: brig use $RUN_ID --take"
+  fi
+}
+own_run() {
+  local s; s="$(be_self_id)"
+  if [[ -z "${CLAUDE_CODE_SESSION_ID:-}" ]]; then rm -f "$RUN/owner"
+  else printf 'session=%s\nat=%s\nsurface=%s\n' "$CLAUDE_CODE_SESSION_ID" "$(date '+%m-%d %H:%M')" "${s:-${1:-}}" >"$RUN/owner"; fi
+  rm -f "$RUN/rebirth.next"
+}
+
 wdir() {
   local d; d="$RUN/workers/$1"
   [[ "$1" =~ ^[A-Za-z0-9_-]+$ && -d "$d" ]] || die "unknown worker: $1"
@@ -479,8 +506,7 @@ self_tokens() {
 }
 # Environment a fresh Claude/Codex session must not inherit from the brigadier's own session.
 clean_env_lines() {
-  echo 'unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SSE_PORT BRIG_WORKER BRIG_WORKER_DIR'
-  if [[ -n "$BRIG_CLAUDE_CONFIG_DIR" ]]; then echo "export CLAUDE_CONFIG_DIR=$(q "$BRIG_CLAUDE_CONFIG_DIR")"; fi
+  echo 'unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SSE_PORT BRIG_WORKER BRIG_WORKER_DIR BRIG_SUCCESSOR'
 }
 # A Read or Edit permission rule for everything under <dir>. Rules take absolute paths as //path, and
 # Claude Code matches Windows paths in their /c/Users/… form, which is how Git Bash writes them.
@@ -702,12 +728,33 @@ cmd_check_doc() {
   echo "$(( n - miss )) of $n current decisions cited"
 }
 
-# Bind this session to a run (resume, or a second tab).
+# brig use <run-id> [--take]: bind this session to a run (resume, or a second tab). A run another
+# session took over is refused while that session's terminal is open, unless --take.
 cmd_use() {
-  local id="${1:?usage: brig use <run-id>}"
+  local id="" take="" sid ids
+  while (( $# )); do
+    case "$1" in
+      --take) take=1; shift ;;
+      -*) die "use: unknown flag $1" ;;
+      *) id="$1"; shift ;;
+    esac
+  done
+  [[ -n "$id" ]] || die "usage: brig use <run-id> [--take]"
   [[ "$id" =~ ^[A-Za-z0-9._-]+$ && -f "$BRIG_HOME/runs/$id/run.env" ]] || die "no such run: $id"
-  bind_identity "$BRIG_HOME/runs/$id"
-  echo "$BRIG_HOME/runs/$id"
+  export BRIG_RUN="$BRIG_HOME/runs/$id"
+  open_run
+  if not_owner; then
+    if [[ -z "$take" ]]; then
+      sid="$(owner_field surface)"
+      # A terminal that can't be checked counts as open.
+      ids="$(be_live_ids 2>/dev/null)" || ids="$sid"
+      if [[ -z "$sid" ]] || grep -qxF "$sid" <<<"$ids"; then check_owner; fi
+    fi
+    own_run
+    log_event "taken over by $CLAUDE_CODE_SESSION_ID"
+  fi
+  bind_identity "$RUN"
+  echo "$RUN"
 }
 cmd_run() { run_dir; }
 # One run, as fields: id, state, started, finished (or ""), last event, repo, first line of the goal.
@@ -852,6 +899,7 @@ cmd_spawn() {
     echo "# Worker $wid of run $RUN_ID (written by brig spawn)."
     echo "cd $(q "$REPO") || exit 1"
     clean_env_lines
+    if [[ -n "$BRIG_CLAUDE_CONFIG_DIR" ]]; then echo "export CLAUDE_CONFIG_DIR=$(q "$BRIG_CLAUDE_CONFIG_DIR")"; fi
     # A terminal app on Windows starts its tabs with its own environment, not the brigadier's.
     win_launch_lines
     echo "export BRIG_WORKER=$(q "$wid") BRIG_WORKER_DIR=$(q "$d") BRIG_RUN=$(q "$RUN") BRIG_SKILL_DIR=$(q "$SKILL_DIR")"
@@ -1060,6 +1108,7 @@ cmd_rebirth() {
   local effort="$BRIG_DEFAULT_EFFORT"
   if (( $(effort_rank "$effort") == 0 || $(effort_rank "$effort") > $(effort_rank "$BRIG_MAX_EFFORT") )); then effort="$BRIG_MAX_EFFORT"; fi
   check_effort "$effort"
+  local token; token="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"; echo "$token" >"$RUN/rebirth.next"
   local skip=false; [[ "$BRIG_PERMISSION_MODE" == bypassPermissions ]] && skip=true
   # Like a worker's own dir: the run dir is a working directory the new brigadier reads and edits
   # (ledger, messages) without a prompt.
@@ -1072,7 +1121,7 @@ cmd_rebirth() {
     echo "cd $(q "$REPO") || exit 1"
     clean_env_lines
     win_launch_lines
-    echo "export BRIG_RUN=$(q "$RUN")"
+    echo "export BRIG_RUN=$(q "$RUN") BRIG_SUCCESSOR=$token"
     printf 'exec claude --permission-mode %s --settings %s --model %s --effort %s --name %s %s\n' \
       "$(q "$BRIG_PERMISSION_MODE")" "$(q "$(native_path "$RUN/rebirth-settings.json")")" "$(q "$model")" "$(q "$effort")" \
       "$(q "Brigadier · ${RUN_ID#*-*-}")" "$(q "$prompt")"
@@ -1114,10 +1163,11 @@ cmd_rebirth() {
   fi
 }
 
-# brig ack: a reborn brigadier confirms it has recovered (ledger read, wait started).
+# brig ack: a reborn brigadier confirms it has recovered (ledger read, wait started). It leads the run from here.
 cmd_ack() {
   open_run
   bind_identity "$RUN"
+  own_run "$(readf "$RUN/rebirth.surface")"
   { identity; date '+%Y-%m-%d %H:%M:%S'; } >"$RUN/rebirth.ack"
   log_event "ack from $(identity || true)"
   echo "acknowledged"
@@ -1172,6 +1222,8 @@ cmd_wait() {
   open_run
   local deadline=$(( $(now) + timeout ))
   while :; do
+    # A wait started before a hand-over ends as soon as the run has a new leader.
+    check_owner
     local events=() surfaces="" have_surfaces=""
     if surfaces="$(be_live_ids 2>/dev/null)"; then have_surfaces=1; fi
     if [[ -z "${BRIG_WORKER:-}" && -n "${CLAUDE_CODE_SESSION_ID:-}" && "$(readf "$RUN/.rebirth_flag")" != "$CLAUDE_CODE_SESSION_ID" ]]; then
@@ -1619,7 +1671,8 @@ brig $BRIG_VERSION: Brigadier worker control (runs live in $BRIG_HOME/runs)
   doctor                          check this machine (terminal backend, claude, codex, jq, config)
   config                          effective settings and where each comes from
   init <slug> [--slash CMD]       new run in this repo; prints BRIG_RUN=<run-id> (pass it on every later call)
-  use <run-id> | run              bind this session to a run / print the bound run
+  use <run-id> [--take]           bind this session to a run; --take: also when another open session leads it
+  run                             print the bound run
   runs [--here | --overlap]       list runs (state, start, last event, repo, goal); --here: this repo only;
                                   --overlap: other runs on this run's repo that were active during it
   spawn <wid> <task-file> [--agent claude|codex] [--title T] [--model M] [--effort E] [--continues WID]...
@@ -1636,7 +1689,7 @@ brig $BRIG_VERSION: Brigadier worker control (runs live in $BRIG_HOME/runs)
   screen <wid|successor> [lines]  the worker's terminal screen
   kill <wid|successor>            close a worker's terminal
   rebirth [note-file]             brigadier only: start a fresh brigadier for this run, wait for its 'brig ack', then close this one
-  ack                             a reborn brigadier confirms it has recovered
+  ack                             a reborn brigadier confirms it has recovered; from then on only it may act on the run
   finish "<outcome>"              mark the run finished, notify, clean up the background tmux session
   review code (--base REF|--commit SHA|--uncommitted) [--repo DIR] [--out F] [--effort E] [--focus T]
   review plan <file> [--decisions F] [--repo DIR] [--out F] [--effort E] [--focus T]
@@ -1650,6 +1703,10 @@ EOF
 }
 
 sub="${1:-help}"; shift || true
+# Everything that acts on a run is for the session that leads it.
+case "$sub" in
+  spawn|send|key|trust|handoff|kill|rebirth|wait|finish|log) open_run; check_owner ;;
+esac
 case "$sub" in
   _hook) cmd__hook "$@" ;;
   -h|--help) cmd_help ;;

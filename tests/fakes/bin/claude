@@ -44,7 +44,7 @@ stop() { hook Stop "$(jq -cn --arg m "$1" '{last_assistant_message: $m}')"; prin
 if [[ "$prompt" == /*" resume "* ]]; then
   mode="$(cat "$BRIG_HOME/fake-modes/successor" 2>/dev/null || echo ack)"
   echo "fake brigadier resuming: $prompt"
-  if [[ "$mode" == ack ]]; then sleep 1; bash "$FAKE_BRIG" ack; fi
+  if [[ "$mode" == ack ]]; then sleep 1; CLAUDE_CODE_SESSION_ID="${FAKE_SUCCESSOR_ID:-}" bash "$FAKE_BRIG" ack; fi
   while :; do sleep 1; done
 fi
 
