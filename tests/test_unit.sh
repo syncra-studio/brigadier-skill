@@ -447,7 +447,7 @@ S="$R/workers/w01/settings.json"
 for k in Stop SessionStart UserPromptSubmit Notification PreCompact; do
   expect_has "the $k hook runs Git Bash by its full quoted path" "$(jq -r --arg k "$k" '.hooks[$k][0].hooks[0].command' "$S" | cut -c1-$(( ${#gb} + 3 )))" "\"$gb\" "
 done
-expect_has "so does the statusLine" "$(jq -r .statusLine.command "$S")" "\"$gb\" $SKILL/scripts/brig _hook statusline $R/workers/w01"
+expect_has "so does the statusLine" "$(jq -r .statusLine.command "$S")" "\"$gb\" $(printf '%q' "$SKILL/scripts/brig") _hook statusline $R/workers/w01"
 expect_has "launch.sh keeps MSYS off the slash command" "$L" "export MSYS2_ARG_CONV_EXCL=/brigadier-skill:brigadier"
 expect_has "the kickoff names task.md as a Windows path" "$L" "Read\\ $win/workers/w01/task.md"
 expect_has "--settings gets a Windows path" "$L" "--settings $win/workers/w01/settings.json"
@@ -457,7 +457,7 @@ expect_has "the worker's own dir is added as a Windows path" "$(jq -c .permissio
 expect_has "and its rules use the bash form of the path" "$(jq -c .permissions.allow "$S")" "[\"Read(/$R/**)\",\"Edit(/$R/workers/w01/**)\"]"
 brig kill w01 >/dev/null
 brig spawn c01 "$E_DIR/task.md" --agent codex >/dev/null 2>&1
-expect_has "a codex worker starts under Git Bash by its full path" "$(cat "$R/workers/c01/launch.sh")" "exec \"$gb\" $SKILL/scripts/codex-worker"
+expect_has "a codex worker starts under Git Bash by its full path" "$(cat "$R/workers/c01/launch.sh")" "exec \"$gb\" $(printf '%q' "$SKILL/scripts/codex-worker")"
 brig kill c01 >/dev/null
 fake_mode successor ack
 echo "note" >"$E_DIR/note.md"
