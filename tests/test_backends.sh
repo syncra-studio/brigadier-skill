@@ -7,7 +7,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # The fake terminals share one state dir, so the fake cmux can list and close any surface.
 # A wmux-ow id is <surface>@<pty>; the fake terminal knows the pty.
 keys_of() { cat "$FAKE_TERM_DIR/s/$(printf '%s' "${1#*@}" | tr -c 'A-Za-z0-9_-' '_')/keys" 2>/dev/null; }
-fake_gone() { ! bash "$TESTS_DIR/fakes/term/cmux" tree | grep -qF "\"${1#*@}\""; }
+fake_gone() { ! grep -qF "\"${1#*@}\"" <<<"$(bash "$TESTS_DIR/fakes/term/cmux" tree)"; }
 
 lifecycle() {
   local kind="$1" out

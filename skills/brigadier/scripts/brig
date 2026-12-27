@@ -1104,7 +1104,7 @@ cmd_trust() {
   if [[ -n "$yes" ]]; then
     for (( i = yes - 4; i <= yes + 4; i++ )); do
       (( i >= 1 )) || continue
-      if sed -n "${i}p" <<<"$txt" | grep -q '❯'; then cur="$i"; n=$((n + 1)); fi
+      if [[ "$(sed -n "${i}p" <<<"$txt")" == *'❯'* ]]; then cur="$i"; n=$((n + 1)); fi
     done
   fi
   if [[ -z "$yes" || "$n" -ne 1 ]]; then
@@ -1126,7 +1126,7 @@ cmd_trust() {
     for (( i = 0; i < 10; i++ )); do
       sleep 0.3
       txt="$(be_read "$sid" 30 2>/dev/null)" || continue
-      if grep -F "$TRUST_YES" <<<"$txt" | tail -1 | grep -q '❯'; then on_yes=1; break; fi
+      if [[ "$(grep -F "$TRUST_YES" <<<"$txt" | tail -1)" == *'❯'* ]]; then on_yes=1; break; fi
     done
     if [[ -z "$on_yes" ]]; then
       log_event "trust $wid: pressed ${keys[*]}, but the cursor isn't on Yes; Enter not pressed"
@@ -1153,7 +1153,7 @@ cmd_kill() {
     [[ -z "$w" ]] || die "$wid still has live workers ($w); it must close them first, or do it yourself: brig --run $(basename "$r") kill <wid>"
     touch "$r/.stream_closed"
   elif [[ "$wid" != successor ]]; then echo closed >"$(wdir "$wid")/.state"; fi
-  if be_live_ids 2>/dev/null | grep -qxF "$sid"; then be_close "$sid"; fi
+  if grep -qxF "$sid" <<<"$(be_live_ids 2>/dev/null)"; then be_close "$sid"; fi
   log_event "kill $wid"
   echo "closed $wid"
 }

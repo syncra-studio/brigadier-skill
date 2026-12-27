@@ -24,7 +24,7 @@ WS="ws-test"
 # the pane's screen (the agent's own permission dialog), input.send and every key but escape are refused,
 # with an error that starts with the method name.
 gated() {
-  ft_read "$1" 60 2>/dev/null | grep -Eq '^[[:space:]│]*[❯>›»][[:space:]]*[0-9]{1,2}[.)][[:space:]]+[^[:space:]]' || return 1
+  grep -Eq '^[[:space:]│]*[❯>›»][[:space:]]*[0-9]{1,2}[.)][[:space:]]+[^[:space:]]' <<<"$(ft_read "$1" 60 2>/dev/null)" || return 1
   err "$2: pane \"$1\" is showing the agent's own permission dialog for tool \"Bash\" — refusing to type at it. A human answers this in the pane."
 }
 mkdir -p "$FAKE_TERM_DIR/ow"
