@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Added
 - Each run has `decisions.md` (the user's decisions word for word and the brigadier's own, with `D` ids) and `open.md` (questions, things only the user can do, promises). They replace the ledger's "Decided on your behalf" and "Waiting on you" sections; runs from older versions keep working.
 - `brig log <text>` adds a line to the ledger's Timeline with the real local time.
