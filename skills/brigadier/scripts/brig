@@ -885,13 +885,22 @@ cmd_spawn() {
   be_watch_hint
 }
 
+# Stdin, word for word, as the next <run>/msgs/<name>-msg-N.md. Prints its path; nothing when it's empty.
+stdin_msg() {
+  local f n=1
+  while [[ -e "$RUN/msgs/$1-msg-$n.md" ]]; do n=$((n + 1)); done
+  f="$RUN/msgs/$1-msg-$n.md"; cat >"$f"
+  if grep -q '[^[:space:]]' "$f"; then echo "$f"; else rm -f "$f"; fi
+}
 # brig send <wid> <text...>      a short line, typed into Claude or queued for Codex
 # brig send <wid> --file <path>  anything longer: the worker is told to read the file
+# brig send <wid> -              the same with stdin, saved under <run>/msgs/ first
 cmd_send() {
-  local wid="${1:?usage: brig send <wid> <text> | brig send <wid> --file <path>}"; shift
+  local wid="${1:?usage: brig send <wid> <text> | --file <path> | -}"; shift
   open_run
   local d; d="$(wdir "$wid")"
   local msg
+  if [[ "$*" == - ]]; then set -- --file "$(stdin_msg "$wid")"; [[ -n "$2" ]] || die "empty message"; fi
   if [[ "${1:-}" == --file ]]; then
     local f; f="$(abspath "${2:?usage: brig send <wid> --file <path>}")"
     [[ -f "$f" ]] || die "no such file: $2"
@@ -1614,7 +1623,8 @@ brig $BRIG_VERSION: Brigadier worker control (runs live in $BRIG_HOME/runs)
   runs [--here | --overlap]       list runs (state, start, last event, repo, goal); --here: this repo only;
                                   --overlap: other runs on this run's repo that were active during it
   spawn <wid> <task-file> [--agent claude|codex] [--title T] [--model M] [--effort E] [--continues WID]...
-  send <wid> <text> | --file F    message a worker (typed into Claude; queued for Codex); long text goes in a file
+  send <wid> <text> | --file F | -  message a worker (typed into Claude; queued for Codex); long text goes in a file,
+                                  or comes from stdin (-) and is saved under <run>/msgs/
   key <wid|successor> <key>...    press keys in order to answer a dialog: enter, escape, up, down, left, right, tab, space, 1-9
   trust <wid>                     accept Claude Code's "trust this folder" dialog (reads it first; presses nothing it can't read)
   handoff <wid>                   standard "write handoff.md and stop" request

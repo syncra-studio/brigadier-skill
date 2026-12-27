@@ -63,4 +63,18 @@ BRIG_RUN="$RID" brig review plan "$E_DIR/plan.md" >/dev/null 2>&1
 expect_not "a run without decisions asks nothing extra" "$(cat "$FAKE_LOG")" "must carry out"
 unset BRIG_RUN
 
+echo "== send - (a message from stdin)"
+new_env cmux
+RID="$(run_id_of "$(brig init stdin)")"; export BRIG_RUN="$RID"; R="$BRIG_HOME/runs/$RID"
+fake_mode w01 ask; brig spawn w01 "$E_DIR/task.md" >/dev/null 2>&1
+# shellcheck disable=SC2016 # literal text
+printf 'keep `this`\nand $(that)\n' | brig send w01 - >/dev/null
+# shellcheck disable=SC2016
+check "stdin is kept word for word in msgs/" test "$(cat "$R/msgs/w01-msg-1.md")" == "$(printf 'keep `this`\nand $(that)')"
+expect_has "and the worker is told to read it" "$(cat "$FAKE_TERM_DIR/log")" "Read $R/msgs/w01-msg-1.md and proceed"
+echo again | brig send w01 - >/dev/null
+check "the next one gets its own file" test "$(cat "$R/msgs/w01-msg-2.md")" == again
+expect_has "empty stdin is refused" "$(printf '' | brig send w01 - 2>&1)" "empty message"
+brig kill w01 >/dev/null; unset BRIG_RUN
+
 summary
