@@ -120,4 +120,57 @@ expect_has "and gets the new owner" "$(cat "$R/owner")" "session=old-session"
 brig kill successor >/dev/null; brig kill w01 >/dev/null
 unset BRIG_RUN FAKE_SUCCESSOR_ID
 
+echo "== worker settings"
+new_env cmux
+RID="$(run_id_of "$(brig init settings)")"; export BRIG_RUN="$RID"; R="$BRIG_HOME/runs/$RID"
+launch() { cat "$R/workers/$1/launch.sh"; }
+cat >"$R/config.env" <<'EOF'
+BRIG_WORKER_ENV="JOBS=3 GLOB=*;x"
+BRIG_WORKER_NICE=5
+BRIG_MAX_WORKERS=20
+EOF
+fake_mode w01 ctx
+brig spawn w01 "$E_DIR/task.md" --ctx-tokens 150000 >/dev/null 2>&1
+brig spawn c01 "$E_DIR/task.md" --agent codex >/dev/null 2>&1
+expect_has "BRIG_WORKER_ENV reaches a worker" "$(launch w01)" "export JOBS=3"
+expect_has "quoted, never expanded" "$(launch w01)" 'export GLOB=\*\;x'
+expect_has "BRIG_WORKER_NICE lowers its priority" "$(launch w01)" "exec nice -n 5 claude "
+expect_has "Codex workers get both" "$(launch c01)" "export JOBS=3"
+expect_has "nice too" "$(launch c01)" "exec nice -n 5 bash"
+expect_has "a waiting worker isn't compacted" "$(jq -c .idleCompaction "$R/workers/w01/settings.json")" "false"
+expect_has "a worker's own token limit counts" "$(BRIG_CTX_PCT=99 brig wait 20 2>&1)" "limits 99% / 150k"
+expect_has "--ctx-tokens wants a number" "$(brig spawn w02 "$E_DIR/task.md" --ctx-tokens many 2>&1)" "needs a number"
+expect_has "a bad BRIG_WORKER_ENV is refused" "$(BRIG_WORKER_ENV='rm x' brig spawn w02 "$E_DIR/task.md" 2>&1)" "is not NAME=value"
+expect_has "a bad BRIG_WORKER_NICE too" "$(BRIG_WORKER_NICE=-5 brig spawn w02 "$E_DIR/task.md" 2>&1)" "must be 0 to 19"
+check "and no worker is left behind" test ! -e "$R/workers/w02"
+expect_has "workers hand long look-ups to BRIG_LOOKUP_MODEL" "$(cat "$R/workers/w01/task.md")" "on \`haiku\`"
+BRIG_ALLOWED_MODELS="opus sonnet" brig spawn w03 "$E_DIR/task.md" >/dev/null 2>&1
+expect_has "or to the chore model when that isn't allowed" "$(cat "$R/workers/w03/task.md")" "on \`sonnet\`"
+
+echo "== xhigh needs the user's config and the run's"
+sx() { brig spawn "$@" 2>&1; }
+expect_has "off by default" "$(sx x1 "$E_DIR/task.md" --effort xhigh)" "above BRIG_MAX_EFFORT"
+echo 'BRIG_XHIGH_MODELS=opus' >>"$R/config.env"
+expect_has "a run can't switch it on by itself" "$(sx x1 "$E_DIR/task.md" --effort xhigh)" "above BRIG_MAX_EFFORT"
+expect_has "and config says so" "$(brig config | grep BRIG_XHIGH_MODELS)" "the run's value is ignored"
+echo 'BRIG_XHIGH_MODELS=opus' >"$BRIG_HOME/config.env"
+expect_has "both together allow it" "$(sx x1 "$E_DIR/task.md" --effort xhigh)" "spawned x1 [claude opus effort=xhigh]"
+expect_has "not for another model" "$(sx x2 "$E_DIR/task.md" --effort xhigh --model sonnet)" "above BRIG_MAX_EFFORT"
+expect_has "nor for Codex" "$(sx x2 "$E_DIR/task.md" --effort xhigh --agent codex)" "above BRIG_MAX_EFFORT"
+expect_has "nor for reviews" "$(brig review code --uncommitted --effort xhigh 2>&1)" "above BRIG_MAX_EFFORT"
+expect_has "and never max" "$(sx x2 "$E_DIR/task.md" --effort max)" "above BRIG_MAX_EFFORT"
+sed -i.bak '/XHIGH/d' "$R/config.env"
+expect_has "the user's config alone doesn't" "$(sx x2 "$E_DIR/task.md" --effort xhigh)" "above BRIG_MAX_EFFORT"
+
+echo "== the brigadier's own model and account"
+fake_mode successor ack
+BRIG_CLAUDE_CONFIG_DIR="$E_DIR/second" BRIG_BRIGADIER_MODEL=sonnet BRIG_REBIRTH_TIMEOUT=20 brig rebirth >/dev/null 2>&1
+expect_has "BRIG_BRIGADIER_MODEL picks the reborn brigadier's model" "$(cat "$R/rebirth.sh")" "--model sonnet"
+expect_not "BRIG_CLAUDE_CONFIG_DIR is for workers only" "$(cat "$R/rebirth.sh")" "CLAUDE_CONFIG_DIR"
+BRIG_CLAUDE_CONFIG_DIR="$E_DIR/second" brig spawn w04 "$E_DIR/task.md" >/dev/null 2>&1
+expect_has "which do get it" "$(launch w04)" "export CLAUDE_CONFIG_DIR=$E_DIR/second"
+expect_has "a brigadier model outside the allowed list is refused" "$(BRIG_ALLOWED_MODELS=opus BRIG_BRIGADIER_MODEL=sonnet brig rebirth 2>&1)" "the brigadier's model sonnet is not in BRIG_ALLOWED_MODELS"
+for w in w01 w03 w04 c01 x1 successor; do brig kill "$w" >/dev/null 2>&1; done
+unset BRIG_RUN
+
 summary

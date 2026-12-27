@@ -132,7 +132,8 @@ esac
 
 # ---- configuration ------------------------------------------------------------
 # Precedence: environment > <run>/config.env > ~/.brigadier/config.env > defaults.
-BRIG_KEYS="BRIG_BACKEND BRIG_DEFAULT_MODEL BRIG_CHORE_MODEL BRIG_ALLOWED_MODELS BRIG_DEFAULT_EFFORT BRIG_MAX_EFFORT
+BRIG_KEYS="BRIG_BACKEND BRIG_DEFAULT_MODEL BRIG_CHORE_MODEL BRIG_LOOKUP_MODEL BRIG_BRIGADIER_MODEL BRIG_ALLOWED_MODELS
+BRIG_DEFAULT_EFFORT BRIG_MAX_EFFORT BRIG_XHIGH_MODELS BRIG_WORKER_ENV BRIG_WORKER_NICE
 BRIG_MAX_WORKERS BRIG_CTX_PCT BRIG_CTX_TOKENS BRIG_SELF_TOKENS BRIG_STALL_MIN BRIG_IDLE_SEC BRIG_RATE_PCT BRIG_POLL
 BRIG_CODEX BRIG_CODEX_SANDBOX BRIG_REVIEWER BRIG_PERMISSION_MODE BRIG_CLAUDE_CONFIG_DIR BRIG_REBIRTH_TIMEOUT BRIG_TMUX_SOCKET BRIG_TMUX_MODE"
 ENV_SET=" "
@@ -155,7 +156,7 @@ envset() { [[ "$ENV_SET" == *" $1 "* ]]; }
 #   RUN_CODEX_ON         the run's config.env says BRIG_CODEX=on (the goal names Codex for a role)
 #   USER_DEFAULT_MODEL, USER_ALLOWED_MODELS  the user's own (config file or environment), for the brigadier
 load_config() {
-  local run="${1:-}" k v um ua
+  local run="${1:-}" k v um ua ux
   for k in $BRIG_KEYS; do unset "$k"; done
   RUN_IGNORED=""; RUN_MODEL_DIRECTIVE=""; RUN_CODEX_ON=""
   if [[ -f "$USER_CONFIG" ]]; then source_file "$USER_CONFIG" || die "cannot read $USER_CONFIG"; fi
@@ -165,6 +166,10 @@ load_config() {
   if envset BRIG_ALLOWED_MODELS; then ua="$ENV_BRIG_ALLOWED_MODELS"; fi
   if envset BRIG_DEFAULT_MODEL; then USER_DEFAULT_MODEL="$ENV_BRIG_DEFAULT_MODEL"; fi
   USER_ALLOWED_MODELS="$ua"
+  # xhigh above the ceiling is a two-key switch: the user's config says which models may ever use it, and
+  # a run gets it only by naming them in its own config.
+  ux="${BRIG_XHIGH_MODELS:-}"
+  if [[ -n "$run" ]]; then unset BRIG_XHIGH_MODELS; fi
   if [[ -n "$run" && -f "$run/config.env" ]]; then
     unset BRIG_MAX_EFFORT BRIG_ALLOWED_MODELS
     source_file "$run/config.env" || die "cannot read $run/config.env"
@@ -174,6 +179,9 @@ load_config() {
     if [[ -n "${BRIG_ALLOWED_MODELS:-}" ]] && ! models_within "$BRIG_ALLOWED_MODELS" "$ua"; then
       RUN_IGNORED+="BRIG_ALLOWED_MODELS "; unset BRIG_ALLOWED_MODELS
     fi
+    if [[ -n "${BRIG_XHIGH_MODELS:-}" ]] && ! models_within "$BRIG_XHIGH_MODELS" "$ux"; then
+      RUN_IGNORED+="BRIG_XHIGH_MODELS "; unset BRIG_XHIGH_MODELS
+    fi
     : "${BRIG_MAX_EFFORT:=$um}" "${BRIG_ALLOWED_MODELS:=$ua}"
     if grep -Eq '^[[:space:]]*(export[[:space:]]+)?BRIG_DEFAULT_MODEL=' "$run/config.env"; then RUN_MODEL_DIRECTIVE=1; fi
     if grep -Eq '^[[:space:]]*(export[[:space:]]+)?BRIG_CODEX=["'"'"']?on' "$run/config.env"; then RUN_CODEX_ON=1; fi
@@ -181,6 +189,7 @@ load_config() {
   for k in $ENV_SET; do v="ENV_$k"; printf -v "$k" '%s' "${!v}"; done
   envset BRIG_DEFAULT_MODEL && RUN_MODEL_DIRECTIVE=""
   : "${BRIG_BACKEND:=auto}" "${BRIG_DEFAULT_MODEL:=opus}" "${BRIG_CHORE_MODEL:=sonnet}" "${BRIG_ALLOWED_MODELS:=*}"
+  : "${BRIG_LOOKUP_MODEL:=haiku}" "${BRIG_BRIGADIER_MODEL:=}" "${BRIG_XHIGH_MODELS:=}" "${BRIG_WORKER_ENV:=}" "${BRIG_WORKER_NICE:=}"
   : "${BRIG_DEFAULT_EFFORT:=high}" "${BRIG_MAX_EFFORT:=high}" "${BRIG_MAX_WORKERS:=3}"
   : "${BRIG_CTX_PCT:=70}" "${BRIG_CTX_TOKENS:=300000}" "${BRIG_SELF_TOKENS:=150000}"
   : "${BRIG_STALL_MIN:=30}" "${BRIG_IDLE_SEC:=120}" "${BRIG_RATE_PCT:=95}" "${BRIG_POLL:=15}"
@@ -193,6 +202,11 @@ check_effort() {
   local r m; r="$(effort_rank "$1")"; m="$(effort_rank "$BRIG_MAX_EFFORT")"
   (( r > 0 )) || die "unknown effort '$1' (low, medium, high, xhigh, max)"
   (( r <= m )) || die "effort '$1' is above BRIG_MAX_EFFORT=$BRIG_MAX_EFFORT (raise it in $USER_CONFIG if you mean it)"
+}
+# A Claude worker may go to xhigh above BRIG_MAX_EFFORT on a model BRIG_XHIGH_MODELS names. Never max.
+check_worker_effort() { # <agent> <model> <effort>
+  if [[ "$1" == claude && "$3" == xhigh ]] && models_within "$2" "$BRIG_XHIGH_MODELS"; then return 0; fi
+  check_effort "$3"
 }
 model_allowed() { models_within "$1" "${2:-$BRIG_ALLOWED_MODELS}"; }
 claude_model() {
@@ -508,6 +522,16 @@ self_tokens() {
 clean_env_lines() {
   echo 'unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SSE_PORT BRIG_WORKER BRIG_WORKER_DIR BRIG_SUCCESSOR'
 }
+# BRIG_WORKER_ENV ("NAME=value NAME2=value2") as export lines for a worker's launch script.
+worker_env_lines() {
+  local w words
+  [[ -z "$BRIG_WORKER_NICE" || "$BRIG_WORKER_NICE" =~ ^1?[0-9]$ ]] || die "BRIG_WORKER_NICE '$BRIG_WORKER_NICE' must be 0 to 19"
+  read -r -a words <<<"$BRIG_WORKER_ENV"
+  for w in ${words[@]+"${words[@]}"}; do
+    [[ "$w" =~ ^[A-Za-z_][A-Za-z0-9_]*= && "$w" != BRIG* ]] || die "BRIG_WORKER_ENV: '$w' is not NAME=value (names starting with BRIG are brig's own)"
+    echo "export ${w%%=*}=$(q "${w#*=}")"
+  done
+}
 # A Read or Edit permission rule for everything under <dir>. Rules take absolute paths as //path, and
 # Claude Code matches Windows paths in their /c/Users/… form, which is how Git Bash writes them.
 path_rule() {
@@ -521,12 +545,14 @@ path_rule() {
 # starts with, so the two never disagree. Whatever the permission mode, the worker reads its task, the
 # run's messages and earlier handoffs, and writes its own control files without a prompt: its own dir
 # is a working directory and editable, the rest of the run is readable. Nothing else is granted.
+# idleCompaction off: a worker waiting for its answer keeps its whole context until it hands off.
 claude_settings_json() {
   local hook="$1" d="$2" eff="$3" skip=false
   [[ "$BRIG_PERMISSION_MODE" == bypassPermissions ]] && skip=true
   jq -n --arg h "$hook" --arg d "$(q "$d")" --argjson allowed "$(allowed_json)" --arg eff "$eff" --argjson skip "$skip" \
     --arg dir "$(native_path "$d")" --arg rread "$(path_rule Read "$RUN")" --arg redit "$(path_rule Edit "$d")" '{
     effortLevel: $eff,
+    idleCompaction: false,
     skipDangerousModePermissionPrompt: $skip,
     permissions: {additionalDirectories: [$dir], allow: [$rread, $redit]},
     statusLine: {type: "command", command: "\($h) statusline \($d)"},
@@ -831,29 +857,34 @@ render_protocol() {
   t="${t//"{{ALLOWED_MODELS}}"/$allowed}"
   t="${t//"{{DEFAULT_MODEL}}"/$BRIG_DEFAULT_MODEL}"
   t="${t//"{{CHORE_MODEL}}"/$BRIG_CHORE_MODEL}"
+  local m="$BRIG_DEFAULT_MODEL" c
+  for c in "$BRIG_CHORE_MODEL" "$BRIG_LOOKUP_MODEL"; do if model_allowed "$c"; then m="$c"; fi; done
+  t="${t//"{{LOOKUP_MODEL}}"/$m}"
   t="${t//"{{MAX_EFFORT}}"/$BRIG_MAX_EFFORT}"
   printf '%s\n' "$t"
 }
 
-# brig spawn <wid> <task-file> [--agent claude|codex] [--title T] [--model M] [--effort E] [--continues WID]...
+# brig spawn <wid> <task-file> [--agent claude|codex] [--title T] [--model M] [--effort E]
+#            [--ctx-tokens N] [--continues WID]...
 cmd_spawn() {
   local wid="${1:?usage: brig spawn <wid> <task-file> [flags]}" taskf="${2:?task file}"; shift 2
   open_run
-  local agent=claude title="" model="" effort="$BRIG_DEFAULT_EFFORT" prev=()
+  local agent=claude title="" model="" effort="$BRIG_DEFAULT_EFFORT" lim="" prev=()
   while (( $# )); do
     case "$1" in
       --agent) agent="$2"; shift 2 ;;
       --title) title="$2"; shift 2 ;;
       --model) model="$2"; shift 2 ;;
       --effort) effort="$2"; shift 2 ;;
+      --ctx-tokens) lim="$2"; [[ "$lim" =~ ^[1-9][0-9]*$ ]] || die "--ctx-tokens needs a number"; shift 2 ;;
       --continues) prev+=("$2"); shift 2 ;;
       *) die "spawn: unknown flag $1" ;;
     esac
   done
   [[ "$wid" =~ ^[A-Za-z0-9_-]+$ ]] || die "worker id must be letters, digits, '-' or '_' (e.g. w01)"
   [[ -f "$taskf" ]] || die "task file not found: $taskf"
-  check_effort "$effort"
   check_permission_mode
+  local env_lines; env_lines="$(worker_env_lines)"
   case "$agent" in
     claude) model="$(claude_model "$model")" ;;
     codex) [[ -z "$RUN_MODEL_DIRECTIVE" || -n "$RUN_CODEX_ON" ]] \
@@ -862,6 +893,7 @@ cmd_spawn() {
            [[ "$model" != *claude* ]] || die "codex model '$model' makes no sense" ;;
     *) die "agent must be claude or codex" ;;
   esac
+  check_worker_effort "$agent" "$model" "$effort"
   local d="$RUN/workers/$wid"
   [[ -e "$d" ]] && die "worker $wid already exists (never reuse a worker id)"
   # Successors don't count against the cap while their predecessors are still open.
@@ -887,11 +919,13 @@ cmd_spawn() {
     cat "$taskf"
   } >"$d/task.md"
   echo "$agent" >"$d/agent"
+  if [[ -n "$lim" ]]; then echo "$lim" >"$d/ctx_tokens"; fi
   # Codex workers accept queued messages only with this token, which only brig writes.
   if [[ "$agent" == codex ]]; then
     (umask 077; od -An -tx1 -N16 /dev/urandom | tr -d ' \n' >"$d/.inbox_token")
     [[ -s "$d/.inbox_token" ]] || die "could not create the inbox token for $wid"
   fi
+  local nice="${BRIG_WORKER_NICE:+nice -n $BRIG_WORKER_NICE }"
   local kickoff; kickoff="Read $(native_path "$d/task.md") and follow it exactly. It holds your whole task and the protocol for this session."
 
   {
@@ -902,14 +936,15 @@ cmd_spawn() {
     if [[ -n "$BRIG_CLAUDE_CONFIG_DIR" ]]; then echo "export CLAUDE_CONFIG_DIR=$(q "$BRIG_CLAUDE_CONFIG_DIR")"; fi
     # A terminal app on Windows starts its tabs with its own environment, not the brigadier's.
     win_launch_lines
+    if [[ -n "$env_lines" ]]; then printf '%s\n' "$env_lines"; fi
     echo "export BRIG_WORKER=$(q "$wid") BRIG_WORKER_DIR=$(q "$d") BRIG_RUN=$(q "$RUN") BRIG_SKILL_DIR=$(q "$SKILL_DIR")"
     if [[ "$agent" == claude ]]; then
       claude_settings_json "$(bash_cmd) $(q "$BRIG_SCRIPT") _hook" "$d" "$effort" >"$d/settings.json"
-      printf 'exec claude --permission-mode %s --disallowedTools AskUserQuestion EnterPlanMode ExitPlanMode' "$(q "$BRIG_PERMISSION_MODE")"
+      printf 'exec %sclaude --permission-mode %s --disallowedTools AskUserQuestion EnterPlanMode ExitPlanMode' "$nice" "$(q "$BRIG_PERMISSION_MODE")"
       printf ' --settings %s --name %s --model %s --effort %s' "$(q "$(native_path "$d/settings.json")")" "$(q "$wid${title:+ · $title}")" "$(q "$model")" "$(q "$effort")"
       printf ' %s\n' "$(q "$kickoff")"
     else
-      echo "exec $(bash_cmd) $(q "$SKILL_DIR/scripts/codex-worker") $(q "$d") $(q "$REPO") $(q "$effort") $(q "$kickoff") $(q "$model") $(q "$BRIG_CODEX_SANDBOX")"
+      echo "exec $nice$(bash_cmd) $(q "$SKILL_DIR/scripts/codex-worker") $(q "$d") $(q "$REPO") $(q "$effort") $(q "$kickoff") $(q "$model") $(q "$BRIG_CODEX_SANDBOX")"
     fi
   } >"$d/launch.sh"
   chmod +x "$d/launch.sh"
@@ -1098,10 +1133,10 @@ cmd_rebirth() {
   open_run
   if [[ -n "$note" ]]; then note="$(abspath "$note")"; [[ -f "$note" ]] || die "no such note: $1"; fi
   check_permission_mode
-  # The brigadier runs on the user's own default model: a model directive in the goal covers the
-  # workers, so the run's config.env doesn't apply here.
-  local model="$USER_DEFAULT_MODEL"
-  model_allowed "$model" "$USER_ALLOWED_MODELS" || die "BRIG_DEFAULT_MODEL=$model is not in BRIG_ALLOWED_MODELS ($USER_ALLOWED_MODELS); fix $USER_CONFIG"
+  # The brigadier runs on BRIG_BRIGADIER_MODEL, else on the user's own default model: a model directive
+  # in the goal covers the workers, so the run's BRIG_DEFAULT_MODEL doesn't apply here.
+  local model="${BRIG_BRIGADIER_MODEL:-$USER_DEFAULT_MODEL}"
+  model_allowed "$model" "$USER_ALLOWED_MODELS" || die "the brigadier's model $model is not in BRIG_ALLOWED_MODELS ($USER_ALLOWED_MODELS); fix $USER_CONFIG"
   local prompt="${SLASH:-/brigadier} resume $RUN_ID"
   [[ -n "$note" ]] && prompt+=". First read $(native_path "$note"): it is the previous brigadier's note to you."
   # BRIG_MAX_EFFORT holds for the brigadier too: a default above it starts at the ceiling.
@@ -1256,9 +1291,9 @@ cmd_wait() {
             events+=("TRUST_PROMPT $w: Claude Code asks whether to trust ${td:-$(native_path "$REPO")} [options: $(trust_options_of "$ts")]. If it is this run's repo, or a worktree or subfolder of it, accept with 'brig trust $w'; otherwise 'brig kill $w' and put the folder under Waiting on you")
           fi
         fi
-        local c t; c="$(ctx_pct "$d")"; t="$(ctx_tokens "$d")"
-        if (( c >= BRIG_CTX_PCT || t >= BRIG_CTX_TOKENS )) && [[ ! -f "$d/.ctx_flag" ]]; then
-          touch "$d/.ctx_flag"; events+=("CTX_HIGH $w ctx=${c}% (~$(( t / 1000 ))k tokens; limits ${BRIG_CTX_PCT}% / $(( BRIG_CTX_TOKENS / 1000 ))k): send 'brig handoff $w'")
+        local c t lim; c="$(ctx_pct "$d")"; t="$(ctx_tokens "$d")"; lim="$(readf "$d/ctx_tokens" "$BRIG_CTX_TOKENS")"
+        if (( c >= BRIG_CTX_PCT || t >= lim )) && [[ ! -f "$d/.ctx_flag" ]]; then
+          touch "$d/.ctx_flag"; events+=("CTX_HIGH $w ctx=${c}% (~$(( t / 1000 ))k tokens; limits ${BRIG_CTX_PCT}% / $(( lim / 1000 ))k): send 'brig handoff $w'")
         fi
         if [[ -f "$d/precompact.json" && ! -f "$d/.compact_flag" ]]; then
           touch "$d/.compact_flag"; events+=("COMPACTING $w: auto-compaction started before handoff; ask for a handoff right after it finishes")
@@ -1675,7 +1710,8 @@ brig $BRIG_VERSION: Brigadier worker control (runs live in $BRIG_HOME/runs)
   run                             print the bound run
   runs [--here | --overlap]       list runs (state, start, last event, repo, goal); --here: this repo only;
                                   --overlap: other runs on this run's repo that were active during it
-  spawn <wid> <task-file> [--agent claude|codex] [--title T] [--model M] [--effort E] [--continues WID]...
+  spawn <wid> <task-file> [--agent claude|codex] [--title T] [--model M] [--effort E]
+        [--ctx-tokens N] [--continues WID]...   --ctx-tokens: this worker's own handoff limit
   send <wid> <text> | --file F | -  message a worker (typed into Claude; queued for Codex); long text goes in a file,
                                   or comes from stdin (-) and is saved under <run>/msgs/
   key <wid|successor> <key>...    press keys in order to answer a dialog: enter, escape, up, down, left, right, tab, space, 1-9
