@@ -134,7 +134,7 @@ esac
 # Precedence: environment > <run>/config.env > ~/.brigadier/config.env > defaults.
 BRIG_KEYS="BRIG_BACKEND BRIG_DEFAULT_MODEL BRIG_CHORE_MODEL BRIG_LOOKUP_MODEL BRIG_BRIGADIER_MODEL BRIG_ALLOWED_MODELS
 BRIG_DEFAULT_EFFORT BRIG_MAX_EFFORT BRIG_XHIGH_MODELS BRIG_WORKER_ENV BRIG_WORKER_NICE
-BRIG_MAX_WORKERS BRIG_CTX_PCT BRIG_CTX_TOKENS BRIG_SELF_TOKENS BRIG_STALL_MIN BRIG_IDLE_SEC BRIG_RATE_PCT BRIG_POLL
+BRIG_MAX_WORKERS BRIG_MAX_STREAMS BRIG_CTX_PCT BRIG_CTX_TOKENS BRIG_SELF_TOKENS BRIG_STALL_MIN BRIG_IDLE_SEC BRIG_RATE_PCT BRIG_POLL
 BRIG_CODEX BRIG_CODEX_SANDBOX BRIG_REVIEWER BRIG_PERMISSION_MODE BRIG_CLAUDE_CONFIG_DIR BRIG_REBIRTH_TIMEOUT BRIG_TMUX_SOCKET BRIG_TMUX_MODE"
 ENV_SET=" "
 for _k in $BRIG_KEYS; do
@@ -190,7 +190,7 @@ load_config() {
   envset BRIG_DEFAULT_MODEL && RUN_MODEL_DIRECTIVE=""
   : "${BRIG_BACKEND:=auto}" "${BRIG_DEFAULT_MODEL:=opus}" "${BRIG_CHORE_MODEL:=sonnet}" "${BRIG_ALLOWED_MODELS:=*}"
   : "${BRIG_LOOKUP_MODEL:=haiku}" "${BRIG_BRIGADIER_MODEL:=}" "${BRIG_XHIGH_MODELS:=}" "${BRIG_WORKER_ENV:=}" "${BRIG_WORKER_NICE:=}"
-  : "${BRIG_DEFAULT_EFFORT:=high}" "${BRIG_MAX_EFFORT:=high}" "${BRIG_MAX_WORKERS:=3}"
+  : "${BRIG_DEFAULT_EFFORT:=high}" "${BRIG_MAX_EFFORT:=high}" "${BRIG_MAX_WORKERS:=3}" "${BRIG_MAX_STREAMS:=3}"
   : "${BRIG_CTX_PCT:=70}" "${BRIG_CTX_TOKENS:=300000}" "${BRIG_SELF_TOKENS:=150000}"
   : "${BRIG_STALL_MIN:=30}" "${BRIG_IDLE_SEC:=120}" "${BRIG_RATE_PCT:=95}" "${BRIG_POLL:=15}"
   : "${BRIG_CODEX:=auto}" "${BRIG_CODEX_SANDBOX:=workspace-write}" "${BRIG_REVIEWER:=auto}" "${BRIG_PERMISSION_MODE:=bypassPermissions}"
@@ -471,6 +471,25 @@ wdir() {
 }
 workers() { if [[ -d "$RUN/workers" ]]; then find "$RUN/workers" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort; fi; }
 live_workers() { local w; for w in $(workers); do [[ "$(readf "$RUN/workers/$w/.state")" == live ]] && echo "$w"; done; true; }
+# Streams: brigadiers this run's brigadier (the boss) started with `brig delegate`. Each leads a run of
+# its own; <run>/streams/<slug> holds that run's dir, and the stream's run.env names BOSS_RUN and STREAM.
+# Messages between them are files in the receiving run's inbox/, so they work on every terminal.
+streams() { local f; for f in "$RUN"/streams/*; do [[ -f "$f" ]] && basename "$f"; done; true; }
+stream_run() {
+  local d=""; [[ "$1" =~ ^[a-z0-9-]+$ ]] && d="$(readf "$RUN/streams/$1")"
+  [[ -n "$d" && -f "$d/run.env" ]] || die "unknown stream: $1"
+  echo "$d"
+}
+stream_state() { if [[ -f "$1/finished" ]]; then echo finished; elif [[ -f "$1/.stream_closed" ]]; then echo closed; else echo open; fi; }
+open_streams() { local s; for s in $(streams); do [[ "$(stream_state "$(stream_run "$s")")" == open ]] && echo "$s"; done; true; }
+# The terminal a stream's brigadier is in now: a rebirth moves it.
+stream_surface() { local s; s="$(RUN="$1" owner_field surface)"; if [[ -n "$s" ]]; then echo "$s"; else readf "$1/rebirth.surface"; fi; }
+# post <receiving-run> <from> <file>: from is "boss" or a stream's slug.
+post() {
+  local n; n=$(( $(readf "$RUN/.sent-$(basename "$1")" 0) + 1 )); echo "$n" >"$RUN/.sent-$(basename "$1")"
+  mkdir -p "$1/inbox"
+  cp "$3" "$1/inbox/.$2-$$.tmp" && mv -f "$1/inbox/.$2-$$.tmp" "$1/inbox/$2-$(printf '%04d' "$n").md"
+}
 agent_of() { readf "$1/agent" claude; }
 log_event() { echo "$(date '+%H:%M') $*" >>"$RUN/events.log"; }
 
@@ -975,12 +994,31 @@ stdin_msg() {
   f="$RUN/msgs/$1-msg-$n.md"; cat >"$f"
   if grep -q '[^[:space:]]' "$f"; then echo "$f"; else rm -f "$f"; fi
 }
+# brig send boss|stream:<slug> …: a message between a stream and its boss. `brig wait` over there reports it.
+send_run() {
+  local who="$1" to from f; shift
+  if [[ "$who" == boss ]]; then
+    [[ -n "${STREAM:-}" ]] || die "this run has no boss (only a stream started by 'brig delegate' does)"
+    to="$BOSS_RUN"; from="$STREAM"
+    [[ -f "$to/run.env" ]] || die "the boss's run is gone: $to"
+  else to="$(stream_run "${who#stream:}")"; from=boss; fi
+  if [[ "${1:-}" == --file ]]; then f="$(abspath "${2:?usage: brig send $who --file <path>}")"; [[ -f "$f" ]] || die "no such file: $2"
+  elif [[ "$*" == - ]]; then f="$(stdin_msg "to-${who#stream:}")"
+  else f="$(printf '%s\n' "$*" | stdin_msg "to-${who#stream:}")"; fi
+  [[ -n "$f" ]] || die "empty message"
+  post "$to" "$from" "$f"
+  # A stream with no live worker still waits while its boss owes it an answer.
+  if [[ "$who" == boss ]]; then touch "$RUN/.awaiting_boss"; fi
+  log_event "send $who: $(tr '\r\n' '  ' <"$f" | cut -c1-160)"
+  echo "sent to $who"
+}
 # brig send <wid> <text...>      a short line, typed into Claude or queued for Codex
 # brig send <wid> --file <path>  anything longer: the worker is told to read the file
 # brig send <wid> -              the same with stdin, saved under <run>/msgs/ first
 cmd_send() {
   local wid="${1:?usage: brig send <wid> <text> | --file <path> | -}"; shift
   open_run
+  if [[ "$wid" == boss || "$wid" == stream:* ]]; then send_run "$wid" "$@"; return; fi
   local d; d="$(wdir "$wid")"
   local msg
   if [[ "$*" == - ]]; then set -- --file "$(stdin_msg "$wid")"; [[ -n "$2" ]] || die "empty message"; fi
@@ -1019,9 +1057,11 @@ cmd_handoff() {
   cmd_send "$wid" "BRIGADIER: HANDOFF. Your context is filling up. Follow the Handoff section of your protocol now: finish only the atomic step in progress, get the tree coherent, write handoff.md, write 'handoff' to your status file, then end your turn."
 }
 
-# The rebirth successor can be inspected or closed by the name "successor".
+# The rebirth successor can be inspected or closed by the name "successor", a stream as "stream:<slug>".
 target_surface() {
-  if [[ "$1" == successor ]]; then readf "$RUN/rebirth.surface"; else readf "$(wdir "$1")/surface"; fi
+  if [[ "$1" == successor ]]; then readf "$RUN/rebirth.surface"
+  elif [[ "$1" == stream:* ]]; then local r; r="$(stream_run "${1#stream:}")" || exit 1; stream_surface "$r"
+  else readf "$(wdir "$1")/surface"; fi
 }
 
 # brig key <wid|successor> <key>...: press keys in a worker's terminal, in order (answering a dialog).
@@ -1108,7 +1148,11 @@ cmd_kill() {
   local wid="${1:?usage: brig kill <wid>}"
   open_run
   local sid; sid="$(target_surface "$wid")"; [[ -n "$sid" ]] || die "$wid has no terminal"
-  [[ "$wid" == successor ]] || echo closed >"$(wdir "$wid")/.state"
+  if [[ "$wid" == stream:* ]]; then
+    local r w; r="$(stream_run "${wid#stream:}")"; w="$(RUN="$r" live_workers | tr '\n' ' ')"
+    [[ -z "$w" ]] || die "$wid still has live workers ($w); it must close them first, or do it yourself: brig --run $(basename "$r") kill <wid>"
+    touch "$r/.stream_closed"
+  elif [[ "$wid" != successor ]]; then echo closed >"$(wdir "$wid")/.state"; fi
   if be_live_ids 2>/dev/null | grep -qxF "$sid"; then be_close "$sid"; fi
   log_event "kill $wid"
   echo "closed $wid"
@@ -1125,24 +1169,9 @@ cmd_screen() {
   be_read "$sid" "${2:-40}"
 }
 
-# brig rebirth [note-file]: hand this run to a fresh brigadier session, wait until it confirms
-# (it runs 'brig ack' once it has recovered), then close this tab. Run it in the background.
-cmd_rebirth() {
-  local note="${1:-}"
-  [[ -z "${BRIG_WORKER:-}" ]] || die "workers hand off with handoff.md; rebirth is for the brigadier"
-  open_run
-  if [[ -n "$note" ]]; then note="$(abspath "$note")"; [[ -f "$note" ]] || die "no such note: $1"; fi
-  check_permission_mode
-  # The brigadier runs on BRIG_BRIGADIER_MODEL, else on the user's own default model: a model directive
-  # in the goal covers the workers, so the run's BRIG_DEFAULT_MODEL doesn't apply here.
-  local model="${BRIG_BRIGADIER_MODEL:-$USER_DEFAULT_MODEL}"
-  model_allowed "$model" "$USER_ALLOWED_MODELS" || die "the brigadier's model $model is not in BRIG_ALLOWED_MODELS ($USER_ALLOWED_MODELS); fix $USER_CONFIG"
-  local prompt="${SLASH:-/brigadier} resume $RUN_ID"
-  [[ -n "$note" ]] && prompt+=". First read $(native_path "$note"): it is the previous brigadier's note to you."
-  # BRIG_MAX_EFFORT holds for the brigadier too: a default above it starts at the ceiling.
-  local effort="$BRIG_DEFAULT_EFFORT"
-  if (( $(effort_rank "$effort") == 0 || $(effort_rank "$effort") > $(effort_rank "$BRIG_MAX_EFFORT") )); then effort="$BRIG_MAX_EFFORT"; fi
-  check_effort "$effort"
+# write_brigadier_launch <model> <effort> <prompt>: rebirth.sh and its settings, for a brigadier session
+# that leads the run in RUN.
+write_brigadier_launch() {
   local token; token="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"; echo "$token" >"$RUN/rebirth.next"
   local skip=false; [[ "$BRIG_PERMISSION_MODE" == bypassPermissions ]] && skip=true
   # Like a worker's own dir: the run dir is a working directory the new brigadier reads and edits
@@ -1152,16 +1181,43 @@ cmd_rebirth() {
     '{skipDangerousModePermissionPrompt: $skip, permissions: {additionalDirectories: [$dir], allow: ([$rread, $redit] + ([$brig, $native] | unique))}}' >"$RUN/rebirth-settings.json"
   {
     echo '#!/usr/bin/env bash'
-    echo "# Fresh brigadier for run $RUN_ID (written by brig rebirth)."
+    echo "# Fresh brigadier for run $RUN_ID (written by brig rebirth or brig delegate)."
     echo "cd $(q "$REPO") || exit 1"
     clean_env_lines
     win_launch_lines
     echo "export BRIG_RUN=$(q "$RUN") BRIG_SUCCESSOR=$token"
+    if [[ "$BRIG_HOME_SRC" == env ]]; then echo "export BRIG_HOME=$(q "$BRIG_HOME")"; fi
     printf 'exec claude --permission-mode %s --settings %s --model %s --effort %s --name %s %s\n' \
-      "$(q "$BRIG_PERMISSION_MODE")" "$(q "$(native_path "$RUN/rebirth-settings.json")")" "$(q "$model")" "$(q "$effort")" \
-      "$(q "Brigadier · ${RUN_ID#*-*-}")" "$(q "$prompt")"
+      "$(q "$BRIG_PERMISSION_MODE")" "$(q "$(native_path "$RUN/rebirth-settings.json")")" "$(q "$1")" "$(q "$2")" \
+      "$(q "Brigadier · ${RUN_ID#*-*-}")" "$(q "$3")"
   } >"$RUN/rebirth.sh"
   chmod +x "$RUN/rebirth.sh"
+}
+# The model and effort a new brigadier session starts with, as "model effort".
+brigadier_model() {
+  # BRIG_BRIGADIER_MODEL, else the user's own default model: a model directive in the goal covers the
+  # workers, so the run's BRIG_DEFAULT_MODEL doesn't apply here.
+  local model="${BRIG_BRIGADIER_MODEL:-$USER_DEFAULT_MODEL}"
+  model_allowed "$model" "$USER_ALLOWED_MODELS" || die "the brigadier's model $model is not in BRIG_ALLOWED_MODELS ($USER_ALLOWED_MODELS); fix $USER_CONFIG"
+  # BRIG_MAX_EFFORT holds for the brigadier too: a default above it starts at the ceiling.
+  local effort="$BRIG_DEFAULT_EFFORT"
+  if (( $(effort_rank "$effort") == 0 || $(effort_rank "$effort") > $(effort_rank "$BRIG_MAX_EFFORT") )); then effort="$BRIG_MAX_EFFORT"; fi
+  check_effort "$effort"
+  echo "$model $effort"
+}
+
+# brig rebirth [note-file]: hand this run to a fresh brigadier session, wait until it confirms
+# (it runs 'brig ack' once it has recovered), then close this tab. Run it in the background.
+cmd_rebirth() {
+  local note="${1:-}"
+  [[ -z "${BRIG_WORKER:-}" ]] || die "workers hand off with handoff.md; rebirth is for the brigadier"
+  open_run
+  if [[ -n "$note" ]]; then note="$(abspath "$note")"; [[ -f "$note" ]] || die "no such note: $1"; fi
+  check_permission_mode
+  local model effort me; me="$(brigadier_model)"; read -r model effort <<<"$me"
+  local prompt="${SLASH:-/brigadier} resume $RUN_ID"
+  [[ -n "$note" ]] && prompt+=". First read $(native_path "$note"): it is the previous brigadier's note to you."
+  write_brigadier_launch "$model" "$effort" "$prompt"
   rm -f "$RUN/rebirth.ack"
   local self; self="$(be_self_id)"
   local sid; sid="$(be_spawn "$REPO" "$RUN/rebirth.sh" "◆ Brigadier · ${RUN_ID#*-*-}")" || die "could not open a terminal for the new brigadier"
@@ -1198,11 +1254,60 @@ cmd_rebirth() {
   fi
 }
 
+# brig delegate <name> <brief-file> [--repo DIR]: start a stream, another brigadier with a run of its own
+# whose goal is the brief. It opens in this run's terminal like a worker, whatever the backend.
+cmd_delegate() {
+  local name="${1:?usage: brig delegate <name> <brief-file> [--repo DIR]}" brief="${2:?usage: brig delegate <name> <brief-file> [--repo DIR]}" repo="" slug
+  shift 2
+  while (( $# )); do
+    case "$1" in
+      --repo) repo="$(abspath "$2")"; [[ -d "$repo" ]] || die "delegate: no such dir $2"; shift 2 ;;
+      *) die "delegate: unknown flag $1" ;;
+    esac
+  done
+  [[ -z "${BRIG_WORKER:-}" ]] || die "workers don't start streams"
+  open_run
+  [[ -z "${STREAM:-}" ]] || die "a stream doesn't start streams; ask the boss"
+  [[ -f "$brief" ]] || die "delegate: no such brief: $brief"
+  slug="$(tr '[:upper:]' '[:lower:]' <<<"$name" | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//' | cut -c1-40)"
+  [[ -n "$slug" && "$slug" != boss ]] || die "delegate: pick a name with letters or digits (and not 'boss')"
+  [[ ! -e "$RUN/streams/$slug" ]] || die "stream '$slug' exists already; pick a new name"
+  local n; n="$(open_streams | grep -c . || true)"
+  (( n < BRIG_MAX_STREAMS )) || die "already $n open streams (BRIG_MAX_STREAMS=$BRIG_MAX_STREAMS); close one first"
+  check_permission_mode
+  local model effort me tr=0; me="$(brigadier_model)"; read -r model effort <<<"$me"
+  repo="$(cd "${repo:-$REPO}" && { git rev-parse --show-toplevel 2>/dev/null || pwd; })"
+  # Nobody could answer the trust dialog for a stream: it has no `brig trust`.
+  BRIG_CLAUDE_CONFIG_DIR="" claude_trusted "$repo" || tr=$?
+  (( tr != 1 )) || die "Claude Code hasn't trusted $(native_path "$repo") yet, so the stream would stop at its 'trust this folder' dialog. The user starts claude there once and accepts, then run this again"
+  local boss="$RUN" boss_id="$RUN_ID" id base sid; n=1
+  base="$(date +%Y%m%d-%H%M)-$slug"; id="$base"
+  while [[ -e "$BRIG_HOME/runs/$id" ]]; do n=$((n + 1)); id="$base-$n"; done
+  mkdir -p "$BRIG_HOME/runs/$id/workers" "$BRIG_HOME/runs/$id/msgs" "$boss/streams"
+  # Same terminal as this run: only the lines that differ are written over the copy.
+  {
+    cat "$boss/run.env"
+    printf 'RUN_ID=%q\nREPO=%q\nCREATED=%q\nSTREAM=%q\nBOSS_RUN=%q\n' "$id" "$repo" "$(date '+%Y-%m-%d %H:%M')" "$slug" "$boss"
+  } >"$BRIG_HOME/runs/$id/run.env"
+  cp "$brief" "$BRIG_HOME/runs/$id/goal.md"
+  if [[ -f "$boss/config.env" ]]; then cp "$boss/config.env" "$BRIG_HOME/runs/$id/config.env"; fi
+  RUN="$BRIG_HOME/runs/$id"; RUN_ID="$id"; REPO="$repo"
+  write_run_files "$slug"
+  write_brigadier_launch "$model" "$effort" "${SLASH:-/brigadier} resume $id. You lead the new stream '$slug' of the boss run $boss_id; its goal is already in goal.md."
+  sid="$(be_spawn "$repo" "$RUN/rebirth.sh" "◆ $name")" || { rm -rf "$RUN"; die "could not open a terminal for the stream"; }
+  echo "$sid" >"$RUN/rebirth.surface"
+  log_event "init $id as stream $slug of $boss_id"
+  echo "$RUN" >"$boss/streams/$slug"
+  RUN="$boss"; log_event "delegate stream:$slug -> $id ($sid)"
+  echo "stream:$slug started: run $id, surface=$sid"
+}
+
 # brig ack: a reborn brigadier confirms it has recovered (ledger read, wait started). It leads the run from here.
 cmd_ack() {
   open_run
   bind_identity "$RUN"
   own_run "$(readf "$RUN/rebirth.surface")"
+  rm -f "$RUN/.stream_closed"
   { identity; date '+%Y-%m-%d %H:%M:%S'; } >"$RUN/rebirth.ack"
   log_event "ack from $(identity || true)"
   echo "acknowledged"
@@ -1217,6 +1322,11 @@ cmd_status() {
     st="$(readf "$d/.state" '?')"; b="idle"; busy "$d" && b="busy"; [[ "$st" == closed ]] && b="-"
     printf '%-5s %-7s %-9s %-5s %-6s %-5s %-28s %s\n' "$w" "$st" "$(readf "$d/status" '-')" "$(ctx_label "$d")" "$b" "$(rate_label "$d")" "$(readf "$d/model")" "$(readf "$d/title")"
     [[ "$st" == live ]] && summary+="$w $b ctx$(ctx_label "$d") · "
+  done
+  for w in $(streams); do
+    d="$(stream_run "$w")"; st="$(stream_state "$d")"
+    echo "stream:$w  $st  run $(basename "$d")"
+    [[ "$st" == open ]] && summary+="$w · "
   done
   be_status "${summary% · }"
   [[ "$MODE" == background ]] && be_watch_hint
@@ -1259,7 +1369,8 @@ cmd_wait() {
   while :; do
     # A wait started before a hand-over ends as soon as the run has a new leader.
     check_owner
-    local events=() surfaces="" have_surfaces=""
+    # Streams first: one that opens between the two reads would look gone.
+    local events=() surfaces="" have_surfaces="" opened; opened="$(open_streams)"
     if surfaces="$(be_live_ids 2>/dev/null)"; then have_surfaces=1; fi
     if [[ -z "${BRIG_WORKER:-}" && -n "${CLAUDE_CODE_SESSION_ID:-}" && "$(readf "$RUN/.rebirth_flag")" != "$CLAUDE_CODE_SESSION_ID" ]]; then
       local st_; st_="$(self_tokens)"
@@ -1268,7 +1379,22 @@ cmd_wait() {
         events+=("REBIRTH_DUE your own context is ~$(( st_ / 1000 ))k tokens (limit $(( BRIG_SELF_TOKENS / 1000 ))k): update the ledger, then 'brig rebirth [note-file]' in the background")
       fi
     fi
-    local w d
+    local w d m from
+    for m in "$RUN"/inbox/*.md; do
+      [[ -f "$m" ]] || continue
+      # Kept in msgs/; the sender's number stays in the name.
+      from="$(basename "$m")"; mv -f "$m" "$RUN/msgs/from-$from"; m="$RUN/msgs/from-$from"
+      from="${from%-*}"
+      if [[ "$from" == boss ]]; then rm -f "$RUN/.awaiting_boss"; else from="stream:$from"; fi
+      events+=("MESSAGE $from :: $(tr '\r\n' '  ' <"$m" | cut -c1-300) (whole: $m)")
+    done
+    for w in $opened; do
+      d="$(stream_run "$w")"
+      if [[ -n "$have_surfaces" ]] && ! grep -qxF "$(stream_surface "$d")" <<<"$surfaces"; then
+        touch "$d/.stream_closed"
+        events+=("GONE stream:$w: its terminal no longer exists; its run $(basename "$d") keeps its ledger and workers")
+      fi
+    done
     for w in $(live_workers); do
       d="$RUN/workers/$w"
       local sm seen; sm="$(mtime "$d/stop.json")"; seen="$(readf "$d/.seen_stop" 0)"
@@ -1353,7 +1479,7 @@ cmd_wait() {
       local e; for e in "${events[@]}"; do log_event "$e"; echo "» $e"; done
       echo; cmd_status; return 0
     fi
-    if [[ -z "$(live_workers)" ]]; then echo "NO_LIVE_WORKERS"; cmd_status; return 0; fi
+    if [[ -z "$(live_workers)" && -z "$(open_streams)" && ! -f "$RUN/.awaiting_boss" ]]; then echo "NO_LIVE_WORKERS"; cmd_status; return 0; fi
     if (( $(now) >= deadline )); then echo "HEARTBEAT (no events for ${timeout}s)"; cmd_status; return 0; fi
     sleep "$BRIG_POLL"
   done
@@ -1362,11 +1488,19 @@ cmd_wait() {
 # brig finish "<one-line outcome>": mark the run finished, notify, tidy the terminal.
 cmd_finish() {
   open_run
-  local msg="${1:-Run finished}"
+  local msg="${1:-Run finished}" s
+  s="$(open_streams | tr '\n' ' ')"
+  [[ -z "$s" ]] || die "streams still open: ${s}— wait for them, or close them with 'brig kill stream:<name>'"
   date '+%Y-%m-%d %H:%M' >"$RUN/finished"
-  be_status_clear
-  be_notify "Brigadier finished" "$msg — REPORT: $RUN/REPORT.md"
-  be_finish
+  if [[ -n "${STREAM:-}" ]]; then
+    # The terminal belongs to the boss's run, and so does telling the user.
+    printf 'Finished: %s\nReport: %s\n' "$msg" "$RUN/REPORT.md" >"$RUN/msgs/finished.md"
+    if [[ -d "$BOSS_RUN" ]]; then post "$BOSS_RUN" "$STREAM" "$RUN/msgs/finished.md"; fi
+  else
+    be_status_clear
+    be_notify "Brigadier finished" "$msg — REPORT: $RUN/REPORT.md"
+    be_finish
+  fi
   log_event "finish: $msg"
   echo "finished $RUN_ID (report: $RUN/REPORT.md)"
 }
@@ -1714,17 +1848,20 @@ brig $BRIG_VERSION: Brigadier worker control (runs live in $BRIG_HOME/runs)
         [--ctx-tokens N] [--continues WID]...   --ctx-tokens: this worker's own handoff limit
   send <wid> <text> | --file F | -  message a worker (typed into Claude; queued for Codex); long text goes in a file,
                                   or comes from stdin (-) and is saved under <run>/msgs/
+  send boss|stream:<name> ...     the same between a stream and its boss; 'brig wait' over there reports it as MESSAGE
   key <wid|successor> <key>...    press keys in order to answer a dialog: enter, escape, up, down, left, right, tab, space, 1-9
   trust <wid>                     accept Claude Code's "trust this folder" dialog (reads it first; presses nothing it can't read)
   handoff <wid>                   standard "write handoff.md and stop" request
   wait [seconds]                  block until an event: TURN_END, CTX_HIGH, COMPACTING, NEEDS_INPUT, TRUST_PROMPT, INTERRUPTED,
-                                  STALL, GONE, REJECTED, RATE_LIMIT, REBIRTH_DUE, NO_LIVE_WORKERS or HEARTBEAT
+                                  STALL, GONE, REJECTED, MESSAGE, RATE_LIMIT, REBIRTH_DUE, NO_LIVE_WORKERS or HEARTBEAT
   status | watch                  table of workers / refreshing table (background tmux mode shows it in window 0)
   check                           busy flag vs screen per worker: finds turns cut off by Esc or a restart
   last <wid>                      the worker's last reply in full
   screen <wid|successor> [lines]  the worker's terminal screen
   kill <wid|successor>            close a worker's terminal
   rebirth [note-file]             brigadier only: start a fresh brigadier for this run, wait for its 'brig ack', then close this one
+  delegate <name> <brief> [--repo DIR]   start a stream: another brigadier in this terminal, with a run of its own
+                                  whose goal is the brief; 'stream:<name>' works with send, screen, key and kill
   ack                             a reborn brigadier confirms it has recovered; from then on only it may act on the run
   finish "<outcome>"              mark the run finished, notify, clean up the background tmux session
   review code (--base REF|--commit SHA|--uncommitted) [--repo DIR] [--out F] [--effort E] [--focus T]
@@ -1741,13 +1878,13 @@ EOF
 sub="${1:-help}"; shift || true
 # Everything that acts on a run is for the session that leads it.
 case "$sub" in
-  spawn|send|key|trust|handoff|kill|rebirth|wait|finish|log) open_run; check_owner ;;
+  spawn|send|key|trust|handoff|kill|rebirth|delegate|wait|finish|log) open_run; check_owner ;;
 esac
 case "$sub" in
   _hook) cmd__hook "$@" ;;
   -h|--help) cmd_help ;;
   --version) cmd_version ;;
-  init|use|run|runs|spawn|send|key|trust|handoff|kill|rebirth|ack|last|screen|status|watch|check|wait|finish|log|review|config|doctor|setup|version|help) "cmd_$sub" "$@" ;;
+  init|use|run|runs|spawn|send|key|trust|handoff|kill|rebirth|delegate|ack|last|screen|status|watch|check|wait|finish|log|review|config|doctor|setup|version|help) "cmd_$sub" "$@" ;;
   check-doc) cmd_check_doc "$@" ;;
   *) die "unknown command '$sub' (see 'brig help')" ;;
 esac

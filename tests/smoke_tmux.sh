@@ -31,6 +31,13 @@ expect_has "init says how to watch" "$out" "tmux -L $SOCK attach -t brigadier-sm
 check "detached session exists" tmux -L "$SOCK" has-session -t "=brigadier-smoke"
 check "window 0 shows the status table" wait_for 10 bash -c "tmux -L '$SOCK' capture-pane -p -t '=brigadier-smoke:status' | grep -q 'Brigadier ·'"
 flow background brigadier-smoke
+brig delegate part "$E_DIR/task.md" >/dev/null 2>&1
+S="$(cat "$BRIG_HOME/runs/$RID/streams/part")"
+check "a stream's brigadier starts in the session and confirms" wait_for 20 test -f "$S/rebirth.ack"
+brig --run "$(basename "$S")" send boss "hello boss" >/dev/null 2>&1
+expect_has "its message reaches the boss" "$(brig wait 10 2>&1)" "MESSAGE stream:part :: hello boss"
+sid="$(cat "$S/rebirth.surface")"; brig kill stream:part >/dev/null 2>&1
+check "and kill closes its pane" wait_for 10 bash -c "! tmux $TM list-panes -a -F '#{pane_id}' | grep -qxF '$sid'"
 out="$(brig finish "smoke done" 2>&1)"
 check "finish removes the background session" bash -c "! tmux -L '$SOCK' has-session -t '=brigadier-smoke' 2>/dev/null"
 unset BRIG_RUN BRIG_TMUX_SOCKET

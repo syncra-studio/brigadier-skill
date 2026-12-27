@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # What a run keeps and who leads it: decisions and open items, the ledger log, the coverage check,
-# run ownership across a rebirth, per-run worker settings and streams. On the fake cmux.
+# run ownership across a rebirth, and per-run worker settings. On the fake cmux.
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
