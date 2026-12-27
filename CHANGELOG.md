@@ -5,6 +5,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Each run has `decisions.md` (the user's decisions word for word and the brigadier's own, with `D` ids) and `open.md` (questions, things only the user can do, promises). They replace the ledger's "Decided on your behalf" and "Waiting on you" sections; runs from older versions keep working.
+- `brig log <text>` adds a line to the ledger's Timeline with the real local time.
+- `brig check-doc <file>` lists the current decisions a plan or brief never cites, and the ids in it that are superseded or unknown. `brig review plan` also checks the plan against `decisions.md` (`--decisions` names another file).
+- The brigadier asks a user who is present about product and technical direction, one question at a time, and opens with a summary when they come back after 30 minutes or more. While the user is away it still asks nothing.
+- Streams: `brig delegate <name> <brief>` starts another brigadier with a run of its own, on every backend. `brig send stream:<name>` and `brig send boss` carry messages, `brig wait` raises `MESSAGE`, and `screen`, `key` and `kill` take `stream:<name>`. `BRIG_MAX_STREAMS` (3) caps them.
+- One session leads a run: after a rebirth, commands that act on the run refuse in the old session, and its `brig wait` ends. `brig use <run-id>` takes a run over when its leader's terminal is gone; `--take` does it while that is still open.
+- `brig send <wid> -` takes the message from stdin.
+- `brig spawn --ctx-tokens N` sets one worker's own handoff limit.
+- Settings: `BRIG_LOOKUP_MODEL`, `BRIG_BRIGADIER_MODEL`, `BRIG_XHIGH_MODELS` (`xhigh` above the ceiling, only when the user's config and the run's both name the model), `BRIG_WORKER_ENV`, `BRIG_WORKER_NICE`, `BRIG_MAX_STREAMS`.
+- The playbook covers landing small, not rebuilding what exists, benchmarks that never hold a phase, plan reviews once per phase, asking before the clean-up at the end, and running in Antigravity (`agy`).
+
+### Changed
+- Workers hand long code look-ups to one read-only subagent on `BRIG_LOOKUP_MODEL` (default `haiku`) instead of doing them in their own context.
+- Claude Code no longer compacts a worker while it waits for an answer (`idleCompaction: false` in the generated worker settings).
+
+### Fixed
+- `BRIG_CLAUDE_CONFIG_DIR` applies to workers only, as documented; a rebirth used to move the brigadier to that account too.
+- The test suite passes from a checkout with a space in its path.
+
 ## [0.2.0] - 2026-10-16
 
 ### Added

@@ -18,7 +18,7 @@ bash tests/run.sh --no-smoke    # skip the real-tmux smoke test
 bash tests/test_backends.sh cmux tmux-bg   # one suite, some backends
 ```
 
-`tests/test_setup.sh` covers `brig setup` on every platform with fake package managers (`tests/fakes/os/`), and the Windows cases run with a fake `uname` and `cygpath` (`tests/fakes/win/`).
+`tests/test_runs.sh` covers what a run keeps, who leads it and the per-worker settings, and `tests/test_streams.sh` covers `brig delegate` and its messages on every backend. `tests/test_setup.sh` covers `brig setup` on every platform with fake package managers (`tests/fakes/os/`), and the Windows cases run with a fake `uname` and `cygpath` (`tests/fakes/win/`).
 
 You need `shellcheck`, `jq`, `git` and, for the smoke test, `tmux`. The suites put fake `claude`, `codex`, `cmux`, `tmux`, `wmux` and `powershell.exe` (for openwong2kim/wmux's pipe) first on `PATH`, so they never touch your real sessions or spend any quota. Each run uses its own `/tmp/brig-test-XXXXXX` directory and its own tmux server, and cleans up only what it created.
 
@@ -37,7 +37,7 @@ A backend is one file, `skills/brigadier/scripts/backends/<name>.sh`, that `brig
 | `be_read <id> <lines>` | yes | print the last `<lines>` lines of the screen |
 | `be_close <id>` | yes | close it |
 | `be_live_ids` | yes | print every live id, one per line; exit non-zero only if the terminal can't be queried |
-| `be_self_id` | no | the id of the terminal this process runs in, so a rebirth can close the old brigadier |
+| `be_self_id` | no | the id of the terminal this process runs in, so a rebirth can close the old brigadier and `brig` can tell who leads a run |
 | `be_notify <title> <body>`, `be_status <text>`, `be_status_clear` | no | best effort; must never fail |
 | `be_watch_hint` | no | one line telling the user where to watch the workers |
 | `be_finish` | no | clean up at the end of a run |
